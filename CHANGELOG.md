@@ -1,0 +1,11 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Copyright (C) 2026 RS-Key contributors -->
+
+# Changelog
+
+## Unreleased
+
+### 0.3.28
+
+- Build the dashboard from a standalone checkout. The share encoder and the two patched crates use one pinned RS-Key revision.
+- Kept the interactive dashboard, demo provider and one-shot JSON interface.
