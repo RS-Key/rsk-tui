@@ -50,6 +50,10 @@
                 exclude = ["third_party/p256", "third_party/crypto-bigint"]'
               '';
         };
+        linuxLibs = [
+          pkgs.pcsclite
+          pkgs.udev
+        ];
         tui = rust.buildRustPackage {
           pname = manifest.name;
           inherit (manifest) version;
@@ -71,10 +75,11 @@
             outputHashes."rsk-slip39-0.1.0" = "sha256-VFgSu8Fb8XD0jTs7nluG3fVvT+2NgjQ4jvT61ofJmkE=";
           };
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-            pkgs.pcsclite
-            pkgs.udev
-          ];
+          buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibs;
+          # The CLI tests start the binary before Nix installs it.
+          env = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            RUSTFLAGS = "-C link-arg=-Wl,-rpath,${lib.makeLibraryPath linuxLibs}";
+          };
           meta = {
             inherit (manifest) description;
             mainProgram = manifest.name;
