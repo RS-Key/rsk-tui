@@ -49,7 +49,7 @@ The first command prints a human-readable report. The second emits one JSON
 object. The [example](examples/check_status.py) checks the demo flag before
 printing the HID and PC/SC states. It needs only Python 3.
 
-For a real session, start one disposable [virtual key](https://github.com/TheMaxMur/RS-Key/blob/develop/docs/emulator/overview.md)
+For a real session, start one disposable [virtual key](https://docs.rskey.dev/emulator/overview.html)
 with local USB attached, or connect one supported device. Use `rsk-tui --once`
 to check its identity before opening the interactive dashboard with `rsk-tui`.
 The status output can identify a device. Redact it before sharing.
