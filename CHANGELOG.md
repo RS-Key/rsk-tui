@@ -5,6 +5,10 @@
 
 ## Unreleased
 
+### 0.3.29
+
+- Fetch the share encoder and both patched dependencies from `RS-Key/RS-Key` at the same commit.
+
 ### 0.3.28
 
 - Build the dashboard from a standalone checkout. The share encoder and the two patched crates use one pinned RS-Key revision.

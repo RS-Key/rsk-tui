@@ -7,4 +7,4 @@ The project uses the GNU Affero General Public License, version 3 only.
 The dependency graph includes patched crypto-bigint and p256 from RS-Key.
 Both are licensed under AGPL-3.0-only AND (Apache-2.0 OR MIT). For source
 and upstream notices see third_party/crypto-bigint and third_party/p256 at
-https://github.com/TheMaxMur/RS-Key/tree/2d0f490faaf8400d262d667bef9ac0a3675c9033
+https://github.com/RS-Key/RS-Key/tree/2d0f490faaf8400d262d667bef9ac0a3675c9033

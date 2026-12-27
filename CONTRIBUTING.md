@@ -23,7 +23,7 @@ Keep `Cargo.lock` with the executable. Install with
 ## Dependencies and compatibility
 
 The SLIP-39 crate and the patched p256 and crypto-bigint crates come from
-[one RS-Key revision](https://github.com/TheMaxMur/RS-Key/tree/2d0f490faaf8400d262d667bef9ac0a3675c9033). Their licenses and notices stay
+[one RS-Key revision](https://github.com/RS-Key/RS-Key/tree/2d0f490faaf8400d262d667bef9ac0a3675c9033). Their licenses and notices stay
 with their sources. Check `cargo tree --locked -d` and
 `cargo metadata --locked --format-version 1` when changing the revision.
 Verify both patch entries resolve to the intended Git source. Review share
