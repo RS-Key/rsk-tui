@@ -22,4 +22,9 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo build --locked --release
-          cargo run --locked --release -- --demo --json
+      - name: Check the release binary outside the checkout
+        run: |
+          binary="$PWD/target/release/rsk-tui"
+          cd "$(mktemp -d)"
+          "$binary" --demo --json > status.json
+          python3 -c 'import json; assert json.load(open("status.json"))["demo"] is True'
