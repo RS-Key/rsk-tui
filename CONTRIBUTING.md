@@ -40,3 +40,19 @@ Change the version in Cargo.toml for a new build and refresh the root package
 entry in Cargo.lock. Keep patch releases compatible. Record public changes and
 migration guidance in [CHANGELOG.md](CHANGELOG.md). State which operating systems
 and providers you tested. Keep test data synthetic.
+
+## Pre-commit checks
+
+Install [Betterleaks 2.0.3](https://github.com/betterleaks/betterleaks/releases/tag/v2.0.3)
+on your PATH and enable the [hook](.githooks/pre-commit) once per clone.
+
+```sh
+git config --local core.hooksPath .githooks
+git hook run pre-commit
+```
+
+The hook scans the staged snapshot for secrets, redacts findings and
+checks the diff for whitespace errors. Unstaged edits stay out of the checks.
+
+Run `cargo fetch --locked` once. The hook checks formatting, runs Clippy
+on all targets and runs the tests offline. No hardware is required.
