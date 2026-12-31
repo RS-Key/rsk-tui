@@ -7,8 +7,8 @@ Inspect an RS-Key security key in a terminal. The dashboard reads FIDO HID
 and smart card status directly. You can also print a single status report
 for a script. No separate CLI process is required.
 
-Use rsk-tui 0.4.0 with RS-Key 0.5.3 or later for backup, attestation
-and audit commands. For RS-Key 0.5.2, keep rsk-tui 0.3.29.
+rsk-tui 0.4.0 supports backup, attestation and audit commands on
+RS-Key 0.5.2 and 0.5.3. You can update the dashboard before the firmware.
 
 ## With Nix
 

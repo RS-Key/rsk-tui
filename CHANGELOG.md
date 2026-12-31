@@ -7,10 +7,11 @@
 
 ### 0.4.0
 
-- Update RS-Key firmware to 0.5.3 before using this dashboard's vendor
-  operations. For RS-Key 0.5.2, keep rsk-tui 0.3.29. The dashboard now
-  sends and authenticates command `0x52` and reports a version mismatch
-  if the key rejects the command. No operation retries with `0x41`.
+- The dashboard works with RS-Key 0.5.2 and 0.5.3. It reads USB
+  `bcdDevice` from the selected key and uses `0x41` below `0x0C1B`
+  or `0x52` starting at `0x0C1B` for requests and PIN authentication.
+  If the version is missing or the key refuses the command, it reports
+  the problem without trying another command.
 
 ### 0.3.29
 

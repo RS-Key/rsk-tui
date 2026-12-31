@@ -103,10 +103,49 @@ fn ecdh_generation_retries_zero_and_out_of_range_candidates() {
 }
 
 #[test]
-fn vendor_state_and_errors_use_the_current_wire_contract() {
+fn vendor_state_uses_the_usb_release() {
     let state = Value::Map(vec![(iv(1), iv(VENDOR_STATE as i64))]);
-    assert_eq!(vendor_payload(&state), [0x52, 0xa1, 0x01, 0x05]);
-    assert!(vendor_reply(&[0x01]).unwrap_err().contains("0.5.3"));
+    for (bcd, expected) in [
+        (0x0C16, 0x41),
+        (0x0C1A, 0x41),
+        (0x0C1B, 0x52),
+        (0x0C1C, 0x52),
+    ] {
+        assert_eq!(
+            vendor_payload(VendorCommand::for_release(bcd).unwrap(), &state),
+            [expected, 0xa1, 0x01, 0x05],
+            "bcdDevice {bcd:#06x}"
+        );
+    }
+}
+
+#[test]
+fn vendor_authentication_covers_the_selected_command_and_parameters() {
+    let token = [0x77; 32];
+    let params = [0xa1, 0x01, 0x42, 0x31, 0x32];
+    for (bcd, expected) in [(0x0C1A, 0x41), (0x0C1B, 0x52)] {
+        let (_, mac) = gate_param(
+            VendorCommand::for_release(bcd).unwrap(),
+            Some(&token),
+            VENDOR_AUDIT_CHECKPOINT,
+            &params,
+        )
+        .unwrap();
+        let mut message = vec![0xff; 32];
+        message.extend_from_slice(&[expected, 0x08]);
+        message.extend_from_slice(&params);
+        assert_eq!(
+            mac,
+            Value::Bytes(hmac256(&token, &message)),
+            "bcdDevice {bcd:#06x}"
+        );
+    }
+}
+
+#[test]
+fn vendor_errors_do_not_select_another_command() {
+    assert!(VendorCommand::for_release(0).is_err());
+    assert!(vendor_reply(&[0x01]).unwrap_err().contains("bcdDevice"));
     assert_eq!(vendor_reply(&[0x36]).unwrap(), (0x36, None));
     assert_eq!(
         vendor_reply(&[0, 0xa0]).unwrap(),
@@ -119,13 +158,16 @@ fn vendor_state_and_errors_use_the_current_wire_contract() {
 fn seed_export_mac_covers_the_mse_recipient() {
     let token = [0x77; 32];
     let aad = [0x04; 65];
-    let (_, mac) = gate_param(Some(&token), VENDOR_BACKUP_EXPORT, &aad).unwrap();
-    let mut message = vec![0xff; 32];
-    message.extend_from_slice(&[0x52, 0x02]);
-    message.extend_from_slice(&aad);
-    assert_eq!(mac, Value::Bytes(hmac256(&token, &message)));
-    assert_ne!(
-        Some((iv(2), mac)),
-        gate_param(Some(&token), VENDOR_BACKUP_EXPORT, &[])
-    );
+    for (bcd, expected) in [(0x0C1A, 0x41), (0x0C1B, 0x52)] {
+        let command = VendorCommand::for_release(bcd).unwrap();
+        let (_, mac) = gate_param(command, Some(&token), VENDOR_BACKUP_EXPORT, &aad).unwrap();
+        let mut message = vec![0xff; 32];
+        message.extend_from_slice(&[expected, 0x02]);
+        message.extend_from_slice(&aad);
+        assert_eq!(mac, Value::Bytes(hmac256(&token, &message)));
+        assert_ne!(
+            Some((iv(2), mac)),
+            gate_param(command, Some(&token), VENDOR_BACKUP_EXPORT, &[])
+        );
+    }
 }
