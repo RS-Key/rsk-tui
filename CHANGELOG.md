@@ -5,6 +5,13 @@
 
 ## Unreleased
 
+### 0.4.0
+
+- Update RS-Key firmware to 0.5.3 before using this dashboard's vendor
+  operations. For RS-Key 0.5.2, keep rsk-tui 0.3.29. The dashboard now
+  sends and authenticates command `0x52` and reports a version mismatch
+  if the key rejects the command. No operation retries with `0x41`.
+
 ### 0.3.29
 
 - Fetch the share encoder and both patched dependencies from `RS-Key/RS-Key` at the same commit.

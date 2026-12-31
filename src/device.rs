@@ -50,7 +50,9 @@ const CTAPHID_KEEPALIVE: u8 = 0xBB; // device-still-processing status frame
 /// synchronous TUI. Bail past any legitimate ceremony (30s presence window + slack) instead.
 const KEEPALIVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 const FIDO_USAGE_PAGE: u16 = 0xF1D0;
-const CTAP_VENDOR: u8 = 0x41;
+const CTAP_VENDOR: u8 = 0x52;
+const CTAP1_ERR_INVALID_COMMAND: u8 = 0x01;
+const MSG_VENDOR_UPDATE: &str = "Update RS-Key firmware to 0.5.3 or later for vendor commands.";
 const CTAP2_ERR_PIN_REQUIRED: u8 = 0x36;
 const MSG_PIN_REQUIRED: &str = "device requires a PIN (set one and retry)";
 const PERM_ACFG: i64 = 0x20;
@@ -379,17 +381,28 @@ fn send_cbor(dev: &hidapi::HidDevice, cid: [u8; 4], payload: &[u8], ms: i32) -> 
     data
 }
 
-/// Encode + send a vendor (0x41) command and decode the CBOR response map.
-/// Returns `(status, value)`.
-fn vendor(dev: &hidapi::HidDevice, cid: [u8; 4], req: Value, ms: i32) -> (u8, Option<Value>) {
+fn vendor_payload(req: &Value) -> Vec<u8> {
     let mut payload = vec![CTAP_VENDOR];
-    payload.extend_from_slice(&cbor(&req));
-    let r = send_cbor(dev, cid, &payload, ms);
-    match r.first() {
+    payload.extend_from_slice(&cbor(req));
+    payload
+}
+
+fn vendor_reply(r: &[u8]) -> Result<(u8, Option<Value>), String> {
+    Ok(match r.first() {
+        Some(&CTAP1_ERR_INVALID_COMMAND) => return Err(MSG_VENDOR_UPDATE.into()),
         Some(0) => (0, ciborium::de::from_reader(&r[1..]).ok()),
         Some(s) => (*s, None),
-        None => (0xFF, None),
-    }
+        None => return Err("no response (timeout / no touch)".into()),
+    })
+}
+
+fn vendor(
+    dev: &hidapi::HidDevice,
+    cid: [u8; 4],
+    req: Value,
+    ms: i32,
+) -> Result<(u8, Option<Value>), String> {
+    vendor_reply(&send_cbor(dev, cid, &vendor_payload(&req), ms))
 }
 
 // ===========================================================================
@@ -597,12 +610,17 @@ fn read_fido(snap: &mut DeviceSnapshot) {
     }
 
     // Vendor STATE — backup + soft-lock.
-    if let (0, Some(v)) = vendor(
+    let state = vendor(
         &dev,
         cid,
         Value::Map(vec![(iv(1), iv(VENDOR_STATE as i64))]),
         READ_TIMEOUT_MS,
-    ) {
+    );
+    if let Err(message) = state {
+        snap.errors.push(message);
+        return;
+    }
+    if let Ok((0, Some(v))) = state {
         snap.backup = Some(BackupState {
             sealed: map_get(&v, 1).and_then(Value::as_bool).unwrap_or(false),
             has_seed: map_get(&v, 2).and_then(Value::as_bool).unwrap_or(false),
@@ -616,7 +634,7 @@ fn read_fido(snap: &mut DeviceSnapshot) {
     }
 
     // Vendor ATT_STATE — org attestation.
-    if let (0, Some(v)) = vendor(
+    if let Ok((0, Some(v))) = vendor(
         &dev,
         cid,
         Value::Map(vec![(iv(1), iv(VENDOR_ATT_STATE as i64))]),
@@ -1126,7 +1144,7 @@ pub fn audit_read(pin: Option<&str>) -> Result<(String, String), String> {
         req.push((iv(3), iv(2)));
         req.push((iv(4), v));
     }
-    let (st, v) = vendor(&dev, cid, Value::Map(req), EXCHANGE_TIMEOUT_MS);
+    let (st, v) = vendor(&dev, cid, Value::Map(req), EXCHANGE_TIMEOUT_MS)?;
     match st {
         0 => {}
         CTAP2_ERR_PIN_REQUIRED => return Err(MSG_PIN_REQUIRED.into()),
@@ -1231,7 +1249,7 @@ pub fn verify_identity(pin: Option<&str>) -> Result<(String, String), String> {
         req.push((iv(3), iv(2)));
         req.push((iv(4), v));
     }
-    let (st, v) = vendor(&dev, cid, Value::Map(req), 30000);
+    let (st, v) = vendor(&dev, cid, Value::Map(req), 30000)?;
     match st {
         0 => {}
         CTAP2_ERR_PIN_REQUIRED => return Err(MSG_PIN_REQUIRED.into()),
@@ -1372,7 +1390,7 @@ fn mse(dev: &hidapi::HidDevice, cid: [u8; 4]) -> Result<([u8; 32], [u8; 65]), St
         (iv(1), iv(VENDOR_MSE as i64)),
         (iv(2), Value::Map(vec![(iv(1), cose_key(&px, &py))])),
     ]);
-    let (st, v) = vendor(dev, cid, req, EXCHANGE_TIMEOUT_MS);
+    let (st, v) = vendor(dev, cid, req, EXCHANGE_TIMEOUT_MS)?;
     if st != 0 {
         return Err(format!("MSE failed: {st:#x}"));
     }
@@ -1447,17 +1465,14 @@ fn fetch_backup_seed(pin: Option<&str>) -> Result<Zeroizing<Vec<u8>>, String> {
         req.push((iv(3), iv(2)));
         req.push((iv(4), v));
     }
-    let mut payload = vec![CTAP_VENDOR];
-    payload.extend_from_slice(&cbor(&Value::Map(req)));
-    let r = send_cbor(&dev, cid, &payload, TOUCH_TIMEOUT_MS);
-    match r.first() {
-        Some(&0) => {}
-        Some(&CTAP2_ERR_PIN_REQUIRED) => return Err(MSG_PIN_REQUIRED.into()),
-        Some(&0x30) => return Err("export refused — already sealed".into()),
-        Some(s) => return Err(format!("export failed: {s:#x}")),
-        None => return Err("no response (timeout / no touch)".into()),
+    let (st, v) = vendor(&dev, cid, Value::Map(req), TOUCH_TIMEOUT_MS)?;
+    match st {
+        0 => {}
+        CTAP2_ERR_PIN_REQUIRED => return Err(MSG_PIN_REQUIRED.into()),
+        0x30 => return Err("export refused — already sealed".into()),
+        s => return Err(format!("export failed: {s:#x}")),
     }
-    let v: Value = ciborium::de::from_reader(&r[1..]).map_err(|_| "decode")?;
+    let v = v.ok_or("decode")?;
     let blob = match map_get(&v, 1) {
         Some(Value::Bytes(b)) if b.len() == 60 => b.clone(),
         _ => return Err("bad export blob".into()),
@@ -1518,7 +1533,7 @@ pub fn backup_finalize() -> Result<String, String> {
         cid,
         Value::Map(vec![(iv(1), iv(VENDOR_BACKUP_FINALIZE as i64))]),
         TOUCH_TIMEOUT_MS,
-    );
+    )?;
     match st {
         0 => Ok("backup window sealed — a factory reset reopens it".into()),
         0x27 => Err("finalize cancelled — no touch".into()),
@@ -1584,7 +1599,7 @@ pub fn backup_restore(phrase: &str, pin: Option<&str>) -> Result<String, String>
         req.push((iv(3), iv(2)));
         req.push((iv(4), v));
     }
-    let (st, _) = vendor(&dev, cid, Value::Map(req), TOUCH_TIMEOUT_MS);
+    let (st, _) = vendor(&dev, cid, Value::Map(req), TOUCH_TIMEOUT_MS)?;
     match st {
         0 => Ok("seed restored — FIDO identity matches the backup".into()),
         CTAP2_ERR_PIN_REQUIRED => Err(MSG_PIN_REQUIRED.into()),
