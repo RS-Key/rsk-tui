@@ -50,7 +50,9 @@ const CTAPHID_KEEPALIVE: u8 = 0xBB; // device-still-processing status frame
 /// synchronous TUI. Bail past any legitimate ceremony (30s presence window + slack) instead.
 const KEEPALIVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 const FIDO_USAGE_PAGE: u16 = 0xF1D0;
-const CTAP_VENDOR: u8 = 0x41;
+const VENDOR_52_RELEASE: u16 = 0x0C1B;
+const CTAP1_ERR_INVALID_COMMAND: u8 = 0x01;
+const MSG_VENDOR_UPDATE: &str = "Vendor command rejected. Check firmware and USB bcdDevice.";
 const CTAP2_ERR_PIN_REQUIRED: u8 = 0x36;
 const MSG_PIN_REQUIRED: &str = "device requires a PIN (set one and retry)";
 const PERM_ACFG: i64 = 0x20;
@@ -72,7 +74,7 @@ const OTP_AID: &[u8] = &[0xA0, 0x00, 0x00, 0x05, 0x27, 0x20, 0x01];
 const INS_LED_GET: u8 = 0x11;
 const SW_OK: (u8, u8) = (0x90, 0x00);
 
-// Vendor subcommands (CTAP_VENDOR).
+// Vendor subcommands.
 const VENDOR_MSE: u8 = 1;
 const VENDOR_BACKUP_EXPORT: u8 = 2;
 const VENDOR_BACKUP_LOAD: u8 = 3;
@@ -255,8 +257,8 @@ fn hid_open_info() -> Option<(hidapi::HidDevice, u16, Option<String>)> {
     Some((dev, bcd, product))
 }
 
-fn hid_open() -> Option<hidapi::HidDevice> {
-    hid_open_info().map(|(d, _, _)| d)
+fn hid_open() -> Option<(hidapi::HidDevice, u16)> {
+    hid_open_info().map(|(dev, bcd, _)| (dev, bcd))
 }
 
 /// Open the FIDO HID device for an **action**, refusing to guess when more than one
@@ -270,9 +272,10 @@ fn hid_open() -> Option<hidapi::HidDevice> {
 /// must not proceed on a guess: `rsk` already refuses these outright via
 /// `connect_fido(exclusive=True)`, and touch-gating binds the ceremony, not the
 /// device it lands on.
-fn hid_open_exclusive() -> Result<hidapi::HidDevice, String> {
+fn hid_open_exclusive() -> Result<(hidapi::HidDevice, VendorCommand), String> {
     refuse_ambiguous(hid_device_count())?;
-    hid_open().ok_or_else(|| "no FIDO device".into())
+    let (dev, bcd) = hid_open().ok_or("no FIDO device")?;
+    Ok((dev, VendorCommand::for_release(bcd)?))
 }
 
 /// The refusal itself, split from the open so it is testable without a device —
@@ -379,17 +382,46 @@ fn send_cbor(dev: &hidapi::HidDevice, cid: [u8; 4], payload: &[u8], ms: i32) -> 
     data
 }
 
-/// Encode + send a vendor (0x41) command and decode the CBOR response map.
-/// Returns `(status, value)`.
-fn vendor(dev: &hidapi::HidDevice, cid: [u8; 4], req: Value, ms: i32) -> (u8, Option<Value>) {
-    let mut payload = vec![CTAP_VENDOR];
-    payload.extend_from_slice(&cbor(&req));
-    let r = send_cbor(dev, cid, &payload, ms);
-    match r.first() {
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum VendorCommand {
+    Legacy = 0x41,
+    Current = 0x52,
+}
+
+impl VendorCommand {
+    fn for_release(bcd: u16) -> Result<Self, String> {
+        match bcd {
+            0 => Err("Vendor command unavailable. Cannot read USB bcdDevice.".into()),
+            VENDOR_52_RELEASE.. => Ok(Self::Current),
+            _ => Ok(Self::Legacy),
+        }
+    }
+}
+
+fn vendor_payload(command: VendorCommand, req: &Value) -> Vec<u8> {
+    let mut payload = vec![command as u8];
+    payload.extend_from_slice(&cbor(req));
+    payload
+}
+
+fn vendor_reply(r: &[u8]) -> Result<(u8, Option<Value>), String> {
+    Ok(match r.first() {
+        Some(&CTAP1_ERR_INVALID_COMMAND) => return Err(MSG_VENDOR_UPDATE.into()),
         Some(0) => (0, ciborium::de::from_reader(&r[1..]).ok()),
         Some(s) => (*s, None),
-        None => (0xFF, None),
-    }
+        None => return Err("no response (timeout / no touch)".into()),
+    })
+}
+
+fn vendor(
+    command: VendorCommand,
+    dev: &hidapi::HidDevice,
+    cid: [u8; 4],
+    req: Value,
+    ms: i32,
+) -> Result<(u8, Option<Value>), String> {
+    vendor_reply(&send_cbor(dev, cid, &vendor_payload(command, &req), ms))
 }
 
 // ===========================================================================
@@ -596,13 +628,26 @@ fn read_fido(snap: &mut DeviceSnapshot) {
         }
     }
 
+    let command = match VendorCommand::for_release(bcd) {
+        Ok(command) => command,
+        Err(message) => {
+            snap.errors.push(message);
+            return;
+        }
+    };
     // Vendor STATE — backup + soft-lock.
-    if let (0, Some(v)) = vendor(
+    let state = vendor(
+        command,
         &dev,
         cid,
         Value::Map(vec![(iv(1), iv(VENDOR_STATE as i64))]),
         READ_TIMEOUT_MS,
-    ) {
+    );
+    if let Err(message) = state {
+        snap.errors.push(message);
+        return;
+    }
+    if let Ok((0, Some(v))) = state {
         snap.backup = Some(BackupState {
             sealed: map_get(&v, 1).and_then(Value::as_bool).unwrap_or(false),
             has_seed: map_get(&v, 2).and_then(Value::as_bool).unwrap_or(false),
@@ -616,7 +661,8 @@ fn read_fido(snap: &mut DeviceSnapshot) {
     }
 
     // Vendor ATT_STATE — org attestation.
-    if let (0, Some(v)) = vendor(
+    if let Ok((0, Some(v))) = vendor(
+        command,
         &dev,
         cid,
         Value::Map(vec![(iv(1), iv(VENDOR_ATT_STATE as i64))]),
@@ -1076,7 +1122,7 @@ pub fn led_cycle_idle() -> Result<String, String> {
 /// nothing. A device that leaves `CAPABILITY_WINK` clear is saying it has no
 /// indicator, so it is reported rather than sent the command.
 pub fn identify() -> Result<String, String> {
-    let dev = hid_open().ok_or("no FIDO HID device found")?;
+    let (dev, _) = hid_open().ok_or("no FIDO HID device found")?;
     let (cid, caps) = ctaphid_init_caps(&dev).ok_or("CTAPHID INIT failed")?;
     if caps & CAPFLAG_WINK == 0 {
         return Err("this build has no indicator to wink with".into());
@@ -1117,16 +1163,17 @@ pub fn reboot(bootsel: bool) -> Result<String, String> {
 /// Read the tamper-evident journal (vendor AUDIT_READ). Read-only; the device
 /// asks for a PIN if one is set, or a touch if not. Returns `(title, pretty body)`.
 pub fn audit_read(pin: Option<&str>) -> Result<(String, String), String> {
-    let dev = hid_open().ok_or("no FIDO device")?;
+    let (dev, bcd) = hid_open().ok_or("no FIDO device")?;
+    let command = VendorCommand::for_release(bcd)?;
     let cid = ctaphid_init(&dev).ok_or("CTAPHID init failed")?;
     let token = pin.map(|p| acfg_token(&dev, cid, p)).transpose()?;
 
     let mut req = vec![(iv(1), iv(VENDOR_AUDIT_READ as i64))];
-    if let Some((_, v)) = gate_param(token.as_ref(), VENDOR_AUDIT_READ, &[]) {
+    if let Some((_, v)) = gate_param(command, token.as_ref(), VENDOR_AUDIT_READ, &[]) {
         req.push((iv(3), iv(2)));
         req.push((iv(4), v));
     }
-    let (st, v) = vendor(&dev, cid, Value::Map(req), EXCHANGE_TIMEOUT_MS);
+    let (st, v) = vendor(command, &dev, cid, Value::Map(req), EXCHANGE_TIMEOUT_MS)?;
     match st {
         0 => {}
         CTAP2_ERR_PIN_REQUIRED => return Err(MSG_PIN_REQUIRED.into()),
@@ -1215,7 +1262,7 @@ fn fold(epoch: &[u8], entries: &[u8]) -> Vec<u8> {
 /// self-signed counterfeit must not read as "verified". Touch-gated;
 /// PIN if one is set.
 pub fn verify_identity(pin: Option<&str>) -> Result<(String, String), String> {
-    let dev = hid_open_exclusive()?;
+    let (dev, command) = hid_open_exclusive()?;
     let cid = ctaphid_init(&dev).ok_or("CTAPHID init failed")?;
     let token = pin.map(|p| acfg_token(&dev, cid, p)).transpose()?;
 
@@ -1227,11 +1274,16 @@ pub fn verify_identity(pin: Option<&str>) -> Result<(String, String), String> {
         (iv(1), iv(VENDOR_AUDIT_CHECKPOINT as i64)),
         (iv(2), subpara),
     ];
-    if let Some((_, v)) = gate_param(token.as_ref(), VENDOR_AUDIT_CHECKPOINT, &raw_subpara) {
+    if let Some((_, v)) = gate_param(
+        command,
+        token.as_ref(),
+        VENDOR_AUDIT_CHECKPOINT,
+        &raw_subpara,
+    ) {
         req.push((iv(3), iv(2)));
         req.push((iv(4), v));
     }
-    let (st, v) = vendor(&dev, cid, Value::Map(req), 30000);
+    let (st, v) = vendor(command, &dev, cid, Value::Map(req), 30000)?;
     match st {
         0 => {}
         CTAP2_ERR_PIN_REQUIRED => return Err(MSG_PIN_REQUIRED.into()),
@@ -1366,13 +1418,17 @@ fn coord(cose: &Value, key: i128) -> Result<[u8; 32], String> {
 }
 
 /// MSE key agreement; returns (channel key, AAD = device pubkey).
-fn mse(dev: &hidapi::HidDevice, cid: [u8; 4]) -> Result<([u8; 32], [u8; 65]), String> {
+fn mse(
+    command: VendorCommand,
+    dev: &hidapi::HidDevice,
+    cid: [u8; 4],
+) -> Result<([u8; 32], [u8; 65]), String> {
     let (sk, px, py) = ecdh_pub();
     let req = Value::Map(vec![
         (iv(1), iv(VENDOR_MSE as i64)),
         (iv(2), Value::Map(vec![(iv(1), cose_key(&px, &py))])),
     ]);
-    let (st, v) = vendor(dev, cid, req, EXCHANGE_TIMEOUT_MS);
+    let (st, v) = vendor(command, dev, cid, req, EXCHANGE_TIMEOUT_MS)?;
     if st != 0 {
         return Err(format!("MSE failed: {st:#x}"));
     }
@@ -1387,10 +1443,15 @@ fn mse(dev: &hidapi::HidDevice, cid: [u8; 4]) -> Result<([u8; 32], [u8; 65]), St
     Ok((hkdf32(b"", &z, &aad), aad))
 }
 
-fn gate_param(token: Option<&[u8; 32]>, subcmd: u8, raw_subpara: &[u8]) -> Option<(Value, Value)> {
+fn gate_param(
+    command: VendorCommand,
+    token: Option<&[u8; 32]>,
+    subcmd: u8,
+    raw_subpara: &[u8],
+) -> Option<(Value, Value)> {
     let token = token?;
     let mut msg = vec![0xffu8; 32];
-    msg.extend_from_slice(&[CTAP_VENDOR, subcmd]);
+    msg.extend_from_slice(&[command as u8, subcmd]);
     msg.extend_from_slice(raw_subpara);
     Some((iv(2), Value::Bytes(hmac256(token, &msg))))
 }
@@ -1402,7 +1463,7 @@ fn gate_param(token: Option<&[u8; 32]>, subcmd: u8, raw_subpara: &[u8]) -> Optio
 /// gating in [`gate_param`].
 pub fn cred_count(pin: Option<&str>) -> Result<(u16, u16), String> {
     let pin = pin.ok_or("a FIDO PIN is required to count resident passkeys")?;
-    let dev = hid_open().ok_or("no FIDO device")?;
+    let (dev, _) = hid_open().ok_or("no FIDO device")?;
     let cid = ctaphid_init(&dev).ok_or("CTAPHID init failed")?;
     let token = pin_uv_token(&dev, cid, pin, PERM_CREDMGMT)?;
     let auth = hmac256(&token, &[CM_GET_CREDS_METADATA]);
@@ -1434,30 +1495,27 @@ pub fn cred_count(pin: Option<&str>) -> Result<(u16, u16), String> {
 /// 32-byte seed. Shared by the BIP-39 and SLIP-39 export paths; the returned
 /// buffer zeroizes on drop.
 fn fetch_backup_seed(pin: Option<&str>) -> Result<Zeroizing<Vec<u8>>, String> {
-    let dev = hid_open_exclusive()?;
+    let (dev, command) = hid_open_exclusive()?;
     let cid = ctaphid_init(&dev).ok_or("CTAPHID init failed")?;
     let token = pin.map(|p| acfg_token(&dev, cid, p)).transpose()?;
-    let (key, aad) = mse(&dev, cid)?;
+    let (key, aad) = mse(command, &dev, cid)?;
 
     let mut req = vec![
         (iv(1), iv(VENDOR_BACKUP_EXPORT as i64)),
         (iv(5), Value::Bytes(aad.to_vec())),
     ];
-    if let Some((_, v)) = gate_param(token.as_ref(), VENDOR_BACKUP_EXPORT, &aad) {
+    if let Some((_, v)) = gate_param(command, token.as_ref(), VENDOR_BACKUP_EXPORT, &aad) {
         req.push((iv(3), iv(2)));
         req.push((iv(4), v));
     }
-    let mut payload = vec![CTAP_VENDOR];
-    payload.extend_from_slice(&cbor(&Value::Map(req)));
-    let r = send_cbor(&dev, cid, &payload, TOUCH_TIMEOUT_MS);
-    match r.first() {
-        Some(&0) => {}
-        Some(&CTAP2_ERR_PIN_REQUIRED) => return Err(MSG_PIN_REQUIRED.into()),
-        Some(&0x30) => return Err("export refused — already sealed".into()),
-        Some(s) => return Err(format!("export failed: {s:#x}")),
-        None => return Err("no response (timeout / no touch)".into()),
+    let (st, v) = vendor(command, &dev, cid, Value::Map(req), TOUCH_TIMEOUT_MS)?;
+    match st {
+        0 => {}
+        CTAP2_ERR_PIN_REQUIRED => return Err(MSG_PIN_REQUIRED.into()),
+        0x30 => return Err("export refused — already sealed".into()),
+        s => return Err(format!("export failed: {s:#x}")),
     }
-    let v: Value = ciborium::de::from_reader(&r[1..]).map_err(|_| "decode")?;
+    let v = v.ok_or("decode")?;
     let blob = match map_get(&v, 1) {
         Some(Value::Bytes(b)) if b.len() == 60 => b.clone(),
         _ => return Err("bad export blob".into()),
@@ -1511,14 +1569,15 @@ fn slip39_body(secret: &[u8; 32], threshold: u8, count: u8) -> Result<String, St
 /// Seal the one-time backup export window (vendor BACKUP_FINALIZE, subcmd 4).
 /// Touch-gated, no PIN; a factory reset reopens it. Irreversible otherwise.
 pub fn backup_finalize() -> Result<String, String> {
-    let dev = hid_open_exclusive()?;
+    let (dev, command) = hid_open_exclusive()?;
     let cid = ctaphid_init(&dev).ok_or("CTAPHID init failed")?;
     let (st, _) = vendor(
+        command,
         &dev,
         cid,
         Value::Map(vec![(iv(1), iv(VENDOR_BACKUP_FINALIZE as i64))]),
         TOUCH_TIMEOUT_MS,
-    );
+    )?;
     match st {
         0 => Ok("backup window sealed — a factory reset reopens it".into()),
         0x27 => Err("finalize cancelled — no touch".into()),
@@ -1568,10 +1627,10 @@ pub fn backup_restore(phrase: &str, pin: Option<&str>) -> Result<String, String>
     let seed = Zeroizing::new(entropy[..32].to_vec());
     entropy.zeroize();
 
-    let dev = hid_open_exclusive()?;
+    let (dev, command) = hid_open_exclusive()?;
     let cid = ctaphid_init(&dev).ok_or("CTAPHID init failed")?;
     let token = pin.map(|p| acfg_token(&dev, cid, p)).transpose()?;
-    let (key, aad) = mse(&dev, cid)?;
+    let (key, aad) = mse(command, &dev, cid)?;
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut nonce);
     let mut blob = nonce.to_vec();
@@ -1580,11 +1639,11 @@ pub fn backup_restore(phrase: &str, pin: Option<&str>) -> Result<String, String>
     let subpara = Value::Map(vec![(iv(1), Value::Bytes(blob))]);
     let raw_subpara = cbor(&subpara);
     let mut req = vec![(iv(1), iv(VENDOR_BACKUP_LOAD as i64)), (iv(2), subpara)];
-    if let Some((_, v)) = gate_param(token.as_ref(), VENDOR_BACKUP_LOAD, &raw_subpara) {
+    if let Some((_, v)) = gate_param(command, token.as_ref(), VENDOR_BACKUP_LOAD, &raw_subpara) {
         req.push((iv(3), iv(2)));
         req.push((iv(4), v));
     }
-    let (st, _) = vendor(&dev, cid, Value::Map(req), TOUCH_TIMEOUT_MS);
+    let (st, _) = vendor(command, &dev, cid, Value::Map(req), TOUCH_TIMEOUT_MS)?;
     match st {
         0 => Ok("seed restored — FIDO identity matches the backup".into()),
         CTAP2_ERR_PIN_REQUIRED => Err(MSG_PIN_REQUIRED.into()),

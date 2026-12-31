@@ -7,6 +7,9 @@ Inspect an RS-Key security key in a terminal. The dashboard reads FIDO HID
 and smart card status directly. You can also print a single status report
 for a script. No separate CLI process is required.
 
+rsk-tui 0.4.0 supports backup, attestation and audit commands on
+RS-Key 0.5.2 and 0.5.3. You can update the dashboard before the firmware.
+
 ## With Nix
 
 The flake targets Apple silicon and Linux on x86-64 or ARM64.
